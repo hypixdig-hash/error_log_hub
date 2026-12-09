@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:get/get.dart';
+import 'package:vansales_firebase_erorrs/app/modules/home/views/van_sales_error_tools.dart';
 import '../controllers/login_controller.dart';
 
 class LoginView extends GetView<LoginController> {
@@ -120,6 +122,18 @@ class LoginView extends GetView<LoginController> {
                     ),
                   ),
 
+                  StreamBuilder<User?>(
+                    stream: FirebaseAuth.instance.authStateChanges(),
+                    initialData: FirebaseAuth.instance.currentUser,
+                    builder: (context, snapshot) {
+                      if (snapshot.data == null) return const SizedBox.shrink();
+                      return TextButton(
+                        style: TextButton.styleFrom(foregroundColor: Colors.white),
+                        onPressed: () => Get.to(() => const VanSalesSavedErrorList()),
+                        child: const Text('Open saved Van Sales errors offline'),
+                      );
+                    },
+                  ),
                   const SizedBox(height: 16),
                 ],
               ),

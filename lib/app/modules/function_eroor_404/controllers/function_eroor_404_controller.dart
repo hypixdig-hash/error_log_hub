@@ -7,6 +7,7 @@ import 'package:get/get.dart';
 import 'package:intl/intl.dart';
 import 'package:excel/excel.dart';
 import 'package:vansales_firebase_erorrs/app/data/utils/error_utils.dart';
+import 'package:vansales_firebase_erorrs/app/data/services/van_sales_read_usage.dart';
 import 'package:vansales_firebase_erorrs/app/data/utils/firebase_app_manager.dart';
 import 'package:vansales_firebase_erorrs/app/modules/exception_eroor/controllers/exception_eroor_controller.dart';
 
@@ -23,7 +24,13 @@ class FunctionEroor404Controller extends GetxController {
   RxList<Map<String, dynamic>> unfilteredErrors = <Map<String, dynamic>>[].obs;
   RxList<GroupedErrorItem> groupedErrors = <GroupedErrorItem>[].obs;
 
-  RxInt limit = 100.obs;
+  RxInt limit = 50.obs;
+  final RxBool hasOlderRecords = false.obs;
+  DocumentSnapshot? _olderRecordsCursor;
+  Query? _pageQuery;
+  int _fetchGeneration = 0;
+  late final bool isVanSales = FirebaseAppManager.getActiveAppId() == FirebaseAppManager.appIdVanSales;
+  final RxBool hasSearched = false.obs;
   Rx<TimeFilter> selectedTimeFilter = TimeFilter.all.obs;
 
   // Search & Filter fields
@@ -44,7 +51,11 @@ class FunctionEroor404Controller extends GetxController {
   @override
   void onInit() {
     super.onInit();
-    fetchErrors();
+    if (isVanSales) {
+      selectedTimeFilter.value = TimeFilter.today;
+    } else {
+      fetchErrors();
+    }
   }
 
   @override
@@ -59,28 +70,60 @@ class FunctionEroor404Controller extends GetxController {
   }
 
   // 🔄 FETCH
-  Future<void> fetchErrors() async {
+  Future<void> fetchErrors({bool loadOlder = false}) async {
+    if (isVanSales && isLoading.value) return;
+    if (loadOlder && (isLoading.value || isLiveMode.value || !hasOlderRecords.value)) {
+      return;
+    }
+    if (isLiveMode.value) {
+      _startLiveListening();
+      return;
+    }
+    final pageSize = limit.value;
+    final timeFilter = selectedTimeFilter.value;
+    final date = selectedDateKey.value;
+    final rsnId = selectedRsnId.value;
+    final fetchGeneration = ++_fetchGeneration;
+    if (!loadOlder) {
+      _olderRecordsCursor = null;
+      hasOlderRecords.value = false;
+    }
     try {
       isLoading.value = true;
 
-      Query query = _firestore.collection(_collectionName);
-      try {
-        query = query.orderBy('Servertimestamp', descending: true);
-      } catch (_) {
-        try {
-          query = query.orderBy('timestamp', descending: true);
-        } catch (_) {}
+      final collection = _firestore.collection(_collectionName);
+      final pageQuery = loadOlder && _pageQuery != null
+          ? _pageQuery!
+          : isVanSales
+              ? buildVanSalesLogQuery(
+                  collection,
+                  timestampField: 'Servertimestamp',
+                  timeFilter: timeFilter,
+                  date: date,
+                  rsnId: rsnId,
+                )
+              : collection.orderBy('Servertimestamp', descending: true);
+      var query = pageQuery;
+      if (loadOlder && _olderRecordsCursor != null) {
+        query = query.startAfterDocument(_olderRecordsCursor!);
       }
-
-      QuerySnapshot snap;
-      if (limit.value == 0) {
-        snap = await query.get();
-      } else {
-        snap = await query.limit(limit.value).get();
+      final page = isVanSales
+          ? await VanSalesReadUsage.to.fetchPage(pageSize, (limit) => query.limit(limit).get())
+          : (snapshot: await query.limit(pageSize).get(), limit: pageSize);
+      final snap = page.snapshot;
+      if (isClosed || isLiveMode.value || fetchGeneration != _fetchGeneration) return;
+      if (isVanSales &&
+          (rsnId != selectedRsnId.value ||
+              (rsnId.isEmpty && (date != selectedDateKey.value || timeFilter != selectedTimeFilter.value)))) {
+        return;
       }
-
-      _processSnapshot(snap);
+      _pageQuery = pageQuery;
+      hasSearched.value = true;
+      _olderRecordsCursor = snap.docs.isEmpty ? null : snap.docs.last;
+      hasOlderRecords.value = snap.docs.length == page.limit;
+      _processSnapshot(snap, append: loadOlder);
     } catch (e, s) {
+      if (isClosed || fetchGeneration != _fetchGeneration) return;
       log('fetchErrors error: $e', stackTrace: s);
       Get.snackbar(
         'Fetch Error',
@@ -88,7 +131,9 @@ class FunctionEroor404Controller extends GetxController {
         snackPosition: SnackPosition.BOTTOM,
       );
     } finally {
-      isLoading.value = false;
+      if (!isClosed && fetchGeneration == _fetchGeneration) {
+        isLoading.value = false;
+      }
     }
   }
 
@@ -109,6 +154,7 @@ class FunctionEroor404Controller extends GetxController {
     } else {
       _liveSubscription?.cancel();
       _liveSubscription = null;
+      fetchErrors();
       Get.snackbar(
         'Live Monitoring Paused',
         'Switched to manual refresh',
@@ -122,6 +168,9 @@ class FunctionEroor404Controller extends GetxController {
 
   void _startLiveListening() {
     _liveSubscription?.cancel();
+    _fetchGeneration++;
+    isLoading.value = false;
+    hasOlderRecords.value = false;
     Query query = _firestore.collection(_collectionName);
     try {
       query = query.orderBy('Servertimestamp', descending: true);
@@ -130,9 +179,7 @@ class FunctionEroor404Controller extends GetxController {
         query = query.orderBy('timestamp', descending: true);
       } catch (_) {}
     }
-    if (limit.value > 0) {
-      query = query.limit(limit.value);
-    }
+    query = query.limit(limit.value);
 
     _liveSubscription = query.snapshots().listen(
       (snap) {
@@ -144,13 +191,17 @@ class FunctionEroor404Controller extends GetxController {
     );
   }
 
-  void _processSnapshot(QuerySnapshot snap) {
-    unfilteredErrors.value = snap.docs.map((doc) {
+  void _processSnapshot(QuerySnapshot snap, {bool append = false}) {
+    final records = snap.docs.map((doc) {
       return {
-        'id': doc.id, // 🔑 CRITICAL FIX: Retain doc.id for delete/exports
         ...doc.data() as Map<String, dynamic>,
+        'id': doc.id,
       };
     }).toList();
+    unfilteredErrors.value = [
+      if (append) ...unfilteredErrors,
+      ...records,
+    ];
 
     final versions = <String>{};
     for (final doc in unfilteredErrors) {
@@ -266,7 +317,16 @@ class FunctionEroor404Controller extends GetxController {
 
   void setTimeFilter(TimeFilter filterType) {
     selectedTimeFilter.value = filterType;
+    if (isVanSales) {
+      selectedDateKey.value = '';
+      if (selectedRsnId.value.isEmpty) hasOlderRecords.value = false;
+    }
     filter();
+  }
+
+  void setRsnFilter(String value) {
+    selectedRsnId.value = value.trim();
+    if (isVanSales) hasOlderRecords.value = false;
   }
 
   void toggleViewMode() {
@@ -283,6 +343,10 @@ class FunctionEroor404Controller extends GetxController {
 
     if (date != null) {
       selectedDateKey.value = DateFormat('MMMM dd, yyyy').format(date);
+      if (isVanSales) {
+        selectedTimeFilter.value = TimeFilter.all;
+        if (selectedRsnId.value.isEmpty) hasOlderRecords.value = false;
+      }
       filter();
     }
   }
@@ -301,7 +365,12 @@ class FunctionEroor404Controller extends GetxController {
     failedFunctionNameController.clear();
     appVersionController.clear();
 
-    fetchErrors();
+    if (isVanSales) {
+      hasOlderRecords.value = false;
+      filter();
+    } else {
+      fetchErrors();
+    }
   }
 
   // 🗑️ DELETE ONE

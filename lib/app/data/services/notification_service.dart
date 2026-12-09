@@ -19,12 +19,12 @@ class NotificationService extends GetxService {
   final RxBool notificationsEnabled = true.obs;
   final RxBool soundEnabled = true.obs;
 
-  // Per-app notification toggles
+  // Per-app notification toggles (default disabled until user turns them on)
   final RxMap<String, bool> appNotifications = <String, bool>{
-    'vansales': true,
-    'ess_face': true,
-    'ess': true,
-    'bsms': true,
+    'vansales': false,
+    'ess_face': false,
+    'ess': false,
+    'bsms': false,
   }.obs;
 
   static const String channelId = 'error_logs_channel';
@@ -36,7 +36,7 @@ class NotificationService extends GetxService {
   final Set<String> _notifiedDocIds = {};
   int _notificationCounter = 1000;
 
-  final List<StreamSubscription> _globalSubscriptions = [];
+  final Map<String, List<StreamSubscription>> _globalSubscriptions = {};
 
   Future<NotificationService> init() async {
     try {
@@ -93,13 +93,14 @@ class NotificationService extends GetxService {
   /// Check whether notifications are enabled for a specific application
   bool isAppEnabled(String appId) {
     if (!notificationsEnabled.value) return false;
-    return appNotifications[appId] ?? true;
+    return appNotifications[appId] ?? false;
   }
 
   /// Toggle notification on/off for a specific application
   Future<void> toggleAppNotification(String appId) async {
-    final current = appNotifications[appId] ?? true;
+    final current = appNotifications[appId] ?? false;
     appNotifications[appId] = !current;
+    _startGlobalMonitoring(onlyAppId: appId);
     await _savePreferences();
 
     final isNowOn = appNotifications[appId]!;
@@ -156,8 +157,8 @@ class NotificationService extends GetxService {
     }
   }
 
-  void _startGlobalMonitoring() {
-    _cancelGlobalMonitoring();
+  void _startGlobalMonitoring({String? onlyAppId}) {
+    _cancelGlobalMonitoring(onlyAppId: onlyAppId);
 
     // 1. RealsoftErpApps (ESS System Logs)
     try {
@@ -264,59 +265,66 @@ class NotificationService extends GetxService {
     required String collectionName,
     required bool isException,
     required String targetRoute,
+    String? onlyAppId,
   }) {
+    if ((onlyAppId != null && onlyAppId != appId) || !isAppEnabled(appId)) {
+      return;
+    }
     try {
       bool isFirstLoad = true;
-      final sub = firestore.collection(collectionName).snapshots().listen((snap) {
-        if (isFirstLoad) {
-          isFirstLoad = false;
-          for (final doc in snap.docs) {
-            _notifiedDocIds.add(doc.id);
-          }
-          log('Initialized monitor for $appId ($collectionName) with ${snap.docs.length} existing docs');
-          return;
-        }
-
-        for (final change in snap.docChanges) {
-          if (change.type == DocumentChangeType.added) {
+      Query<Map<String, dynamic>> query = firestore.collection(collectionName);
+      final isVanSales = appId == FirebaseAppManager.appIdVanSales;
+      if (isVanSales) {
+        query = query.where(
+          isException ? 'timestamp' : 'Servertimestamp',
+          isGreaterThan: Timestamp.now(),
+        );
+      }
+      final sub = query.snapshots(includeMetadataChanges: true).listen((snap) {
+        if (snap.metadata.isFromCache) return;
+        final isInitialSnapshot = isFirstLoad;
+        isFirstLoad = false;
+        if (isInitialSnapshot && !isVanSales) return;
+        final addedDocs = isInitialSnapshot
+            ? snap.docs
+            : snap.docChanges
+                .where((change) => change.type == DocumentChangeType.added)
+                .map((change) => change.doc);
+        for (final addedDoc in addedDocs) {
+          if (!addedDoc.metadata.hasPendingWrites && isAppEnabled(appId)) {
             final doc = {
-              'id': change.doc.id,
+              ...addedDoc.data()!,
+              'id': addedDoc.id,
               '_col': collectionName,
-              ...change.doc.data() as Map<String, dynamic>,
             };
-            log('New error detected in $appId ($collectionName): ${change.doc.id}');
-
-            // Check if notifications are enabled for this specific app
-            if (isAppEnabled(appId)) {
-              notifyError(
-                appId: appId,
-                doc: doc,
-                isException: isException,
-                onInspect: () {
-                  if (Get.currentRoute != targetRoute) {
-                    Get.toNamed(targetRoute);
-                  }
-                },
-              );
-            } else {
-              log('Push notification skipped: Alerts for app "$appId" are turned OFF by user.');
-            }
+            notifyError(
+              appId: appId,
+              doc: doc,
+              isException: isException,
+              onInspect: () {
+                if (Get.currentRoute != targetRoute) {
+                  Get.toNamed(targetRoute);
+                }
+              },
+            );
           }
         }
       }, onError: (e) {
         log('Global monitor error on $appId ($collectionName): $e');
       });
-      _globalSubscriptions.add(sub);
+      (_globalSubscriptions[appId] ??= []).add(sub);
     } catch (e) {
       log('Failed to attach listener to $appId ($collectionName): $e');
     }
   }
 
-  void _cancelGlobalMonitoring() {
-    for (final s in _globalSubscriptions) {
-      s.cancel();
+  void _cancelGlobalMonitoring({String? onlyAppId}) {
+    final appIds = onlyAppId == null ? _globalSubscriptions.keys.toList() : [onlyAppId];
+    for (final appId in appIds) {
+      for (final subscription in _globalSubscriptions.remove(appId) ?? <StreamSubscription>[]) {
+        subscription.cancel();
+      }
     }
-    _globalSubscriptions.clear();
   }
 
   @override
@@ -333,7 +341,6 @@ class NotificationService extends GetxService {
     }
 
     notifyError(
-      appId: targetApp,
       doc: {
         'id': 'test_${DateTime.now().millisecondsSinceEpoch}',
         'functionName': '${_getAppName(targetApp)}_Alert_Test',
@@ -357,6 +364,7 @@ class NotificationService extends GetxService {
 
   void toggleNotifications() {
     notificationsEnabled.value = !notificationsEnabled.value;
+    _startGlobalMonitoring();
     Get.snackbar(
       notificationsEnabled.value ? 'All Alerts Enabled' : 'Master Mute Active',
       notificationsEnabled.value
@@ -413,13 +421,17 @@ class NotificationService extends GetxService {
     final date = (doc['date'] ?? doc['Punch_Time/Date'] ?? '').toString();
     final time = (doc['time'] ?? '').toString();
 
+    final companyName = (doc['CompanyName'] ?? doc['companyName'] ?? '').toString().trim();
+    final companyRSN = (doc['CompanyRSN'] ?? doc['companyRSN'] ?? doc['Comapany'] ?? doc['comapany'] ?? doc['company'] ?? '').toString().trim();
+
     final employeeDisplay = empId.isNotEmpty && empId != 'Unknown' ? '$emp (#$empId)' : emp;
+    final companyDisplay = companyName.isNotEmpty ? '🏢 $companyName | ' : (companyRSN.isNotEmpty ? 'RSN: $companyRSN | ' : '');
     final title = isException ? '🚨 CRASH: $fn' : '⚠️ API ERROR: $fn';
 
     // 1. Trigger System Status Bar Notification
     _showSystemNotification(
       title: title,
-      body: '$employeeDisplay: $errorMsg',
+      body: '$companyDisplay$employeeDisplay: $errorMsg',
       isException: isException,
       onTap: onInspect,
     );
@@ -428,6 +440,7 @@ class NotificationService extends GetxService {
     _showInAppBanner(
       fn: fn,
       emp: employeeDisplay,
+      company: companyName.isNotEmpty ? companyName : (companyRSN.isNotEmpty ? 'RSN: $companyRSN' : ''),
       errorMsg: errorMsg,
       isException: isException,
       timeStr: time.isNotEmpty ? time : date,
@@ -494,6 +507,7 @@ class NotificationService extends GetxService {
   void _showInAppBanner({
     required String fn,
     required String emp,
+    String? company,
     required String errorMsg,
     required bool isException,
     required String timeStr,
@@ -592,6 +606,27 @@ class NotificationService extends GetxService {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
+            if (company != null && company.isNotEmpty) ...[
+              const SizedBox(height: 3),
+              Row(
+                children: [
+                  const Icon(Icons.business_rounded, size: 12, color: Color(0xFF818CF8)),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: Text(
+                      company,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: Color(0xFF818CF8),
+                        fontWeight: FontWeight.w600,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+            ],
             const SizedBox(height: 4),
             Text(
               errorMsg,

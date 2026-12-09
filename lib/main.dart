@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:vansales_firebase_erorrs/app/data/services/notification_service.dart';
+import 'package:vansales_firebase_erorrs/app/data/services/van_sales_read_usage.dart';
+import 'package:vansales_firebase_erorrs/app/data/services/van_sales_saved_errors.dart';
 import 'package:vansales_firebase_erorrs/firebase_options.dart';
 
 import 'app/routes/app_pages.dart';
@@ -32,6 +34,8 @@ Future<void> main() async {
 
   // Initialize Local Notifications and In-App Alert Service
   await Get.putAsync(() => NotificationService().init());
+  await Get.putAsync(() => VanSalesReadUsage().init());
+  await Get.putAsync(() => VanSalesSavedErrors().init());
 
   runApp(
     GetMaterialApp(

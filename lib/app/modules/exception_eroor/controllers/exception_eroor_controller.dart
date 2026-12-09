@@ -7,9 +7,48 @@ import 'package:get/get.dart';
 import 'package:intl/intl.dart';
 import 'package:excel/excel.dart';
 import 'package:vansales_firebase_erorrs/app/data/utils/error_utils.dart';
+import 'package:vansales_firebase_erorrs/app/data/services/van_sales_read_usage.dart';
 import 'package:vansales_firebase_erorrs/app/data/utils/firebase_app_manager.dart';
 
 enum TimeFilter { all, today, last24h, last7d }
+
+Query<Map<String, dynamic>> buildVanSalesLogQuery(
+  CollectionReference<Map<String, dynamic>> collection, {
+  required String timestampField,
+  required TimeFilter timeFilter,
+  required String date,
+  required String rsnId,
+}) {
+  if (rsnId.isNotEmpty) {
+    // A single-field lookup avoids needing a composite index for RSN and time.
+    return collection.where('RSNID', isEqualTo: rsnId);
+  }
+
+  Query<Map<String, dynamic>> query = collection.orderBy(
+    timestampField,
+    descending: true,
+  );
+  final now = DateTime.now();
+  final today = DateTime(now.year, now.month, now.day);
+  final selectedDay = date.isEmpty ? null : DateFormat('MMMM dd, yyyy').parseStrict(date);
+  final earliest = switch (timeFilter) {
+    TimeFilter.all => null,
+    TimeFilter.today => today,
+    TimeFilter.last24h => now.subtract(const Duration(hours: 24)),
+    TimeFilter.last7d => now.subtract(const Duration(days: 7)),
+  };
+  final start = selectedDay != null && (earliest == null || selectedDay.isAfter(earliest))
+      ? selectedDay
+      : earliest;
+  if (start != null) {
+    query = query.where(timestampField, isGreaterThanOrEqualTo: Timestamp.fromDate(start));
+  }
+  if (selectedDay != null) {
+    final end = DateTime(selectedDay.year, selectedDay.month, selectedDay.day + 1);
+    query = query.where(timestampField, isLessThan: Timestamp.fromDate(end));
+  }
+  return query;
+}
 
 class ExceptionEroorController extends GetxController {
   FirebaseFirestore get _firestore => FirebaseAppManager.getFirestore();
@@ -24,7 +63,13 @@ class ExceptionEroorController extends GetxController {
   RxList<Map<String, dynamic>> unfilteredExceptions = <Map<String, dynamic>>[].obs;
   RxList<GroupedErrorItem> groupedExceptions = <GroupedErrorItem>[].obs;
 
-  RxInt limit = 100.obs;
+  RxInt limit = 50.obs;
+  final RxBool hasOlderRecords = false.obs;
+  DocumentSnapshot? _olderRecordsCursor;
+  Query? _pageQuery;
+  int _fetchGeneration = 0;
+  late final bool isVanSales = FirebaseAppManager.getActiveAppId() == FirebaseAppManager.appIdVanSales;
+  final RxBool hasSearched = false.obs;
   Rx<TimeFilter> selectedTimeFilter = TimeFilter.all.obs;
 
   // Search & Filter fields
@@ -45,7 +90,11 @@ class ExceptionEroorController extends GetxController {
   @override
   void onInit() {
     super.onInit();
-    fetchExceptions();
+    if (isVanSales) {
+      selectedTimeFilter.value = TimeFilter.today;
+    } else {
+      fetchExceptions();
+    }
   }
 
   @override
@@ -60,28 +109,60 @@ class ExceptionEroorController extends GetxController {
   }
 
   // 🔄 FETCH DATA
-  Future<void> fetchExceptions() async {
+  Future<void> fetchExceptions({bool loadOlder = false}) async {
+    if (isVanSales && isLoading.value) return;
+    if (loadOlder && (isLoading.value || isLiveMode.value || !hasOlderRecords.value)) {
+      return;
+    }
+    if (isLiveMode.value) {
+      _startLiveListening();
+      return;
+    }
+    final pageSize = limit.value;
+    final timeFilter = selectedTimeFilter.value;
+    final date = selectedDateKey.value;
+    final rsnId = selectedRsnId.value;
+    final fetchGeneration = ++_fetchGeneration;
+    if (!loadOlder) {
+      _olderRecordsCursor = null;
+      hasOlderRecords.value = false;
+    }
     try {
       isLoading.value = true;
 
-      Query query = _firestore.collection(_collectionName);
-      try {
-        query = query.orderBy('timestamp', descending: true);
-      } catch (_) {
-        try {
-          query = query.orderBy('Servertimestamp', descending: true);
-        } catch (_) {}
+      final collection = _firestore.collection(_collectionName);
+      final pageQuery = loadOlder && _pageQuery != null
+          ? _pageQuery!
+          : isVanSales
+              ? buildVanSalesLogQuery(
+                  collection,
+                  timestampField: 'timestamp',
+                  timeFilter: timeFilter,
+                  date: date,
+                  rsnId: rsnId,
+                )
+              : collection.orderBy('timestamp', descending: true);
+      var query = pageQuery;
+      if (loadOlder && _olderRecordsCursor != null) {
+        query = query.startAfterDocument(_olderRecordsCursor!);
       }
-
-      QuerySnapshot snap;
-      if (limit.value == 0) {
-        snap = await query.get();
-      } else {
-        snap = await query.limit(limit.value).get();
+      final page = isVanSales
+          ? await VanSalesReadUsage.to.fetchPage(pageSize, (limit) => query.limit(limit).get())
+          : (snapshot: await query.limit(pageSize).get(), limit: pageSize);
+      final snap = page.snapshot;
+      if (isClosed || isLiveMode.value || fetchGeneration != _fetchGeneration) return;
+      if (isVanSales &&
+          (rsnId != selectedRsnId.value ||
+              (rsnId.isEmpty && (date != selectedDateKey.value || timeFilter != selectedTimeFilter.value)))) {
+        return;
       }
-
-      _processSnapshot(snap);
+      _pageQuery = pageQuery;
+      hasSearched.value = true;
+      _olderRecordsCursor = snap.docs.isEmpty ? null : snap.docs.last;
+      hasOlderRecords.value = snap.docs.length == page.limit;
+      _processSnapshot(snap, append: loadOlder);
     } catch (e, s) {
+      if (isClosed || fetchGeneration != _fetchGeneration) return;
       log('fetchExceptions error: $e', stackTrace: s);
       Get.snackbar(
         'Fetch Error',
@@ -89,7 +170,9 @@ class ExceptionEroorController extends GetxController {
         snackPosition: SnackPosition.BOTTOM,
       );
     } finally {
-      isLoading.value = false;
+      if (!isClosed && fetchGeneration == _fetchGeneration) {
+        isLoading.value = false;
+      }
     }
   }
 
@@ -110,6 +193,7 @@ class ExceptionEroorController extends GetxController {
     } else {
       _liveSubscription?.cancel();
       _liveSubscription = null;
+      fetchExceptions();
       Get.snackbar(
         'Live Monitoring Paused',
         'Switched to manual refresh',
@@ -123,6 +207,9 @@ class ExceptionEroorController extends GetxController {
 
   void _startLiveListening() {
     _liveSubscription?.cancel();
+    _fetchGeneration++;
+    isLoading.value = false;
+    hasOlderRecords.value = false;
     Query query = _firestore.collection(_collectionName);
     try {
       query = query.orderBy('timestamp', descending: true);
@@ -131,9 +218,7 @@ class ExceptionEroorController extends GetxController {
         query = query.orderBy('Servertimestamp', descending: true);
       } catch (_) {}
     }
-    if (limit.value > 0) {
-      query = query.limit(limit.value);
-    }
+    query = query.limit(limit.value);
 
     _liveSubscription = query.snapshots().listen(
       (snap) {
@@ -145,13 +230,17 @@ class ExceptionEroorController extends GetxController {
     );
   }
 
-  void _processSnapshot(QuerySnapshot snap) {
-    unfilteredExceptions.value = snap.docs.map((doc) {
+  void _processSnapshot(QuerySnapshot snap, {bool append = false}) {
+    final records = snap.docs.map((doc) {
       return {
-        'id': doc.id,
         ...doc.data() as Map<String, dynamic>,
+        'id': doc.id,
       };
     }).toList();
+    unfilteredExceptions.value = [
+      if (append) ...unfilteredExceptions,
+      ...records,
+    ];
 
     final versions = <String>{};
     for (final doc in unfilteredExceptions) {
@@ -267,7 +356,16 @@ class ExceptionEroorController extends GetxController {
 
   void setTimeFilter(TimeFilter filterType) {
     selectedTimeFilter.value = filterType;
+    if (isVanSales) {
+      selectedDateKey.value = '';
+      if (selectedRsnId.value.isEmpty) hasOlderRecords.value = false;
+    }
     filter();
+  }
+
+  void setRsnFilter(String value) {
+    selectedRsnId.value = value.trim();
+    if (isVanSales) hasOlderRecords.value = false;
   }
 
   void toggleViewMode() {
@@ -284,6 +382,10 @@ class ExceptionEroorController extends GetxController {
 
     if (date != null) {
       selectedDateKey.value = DateFormat('MMMM dd, yyyy').format(date);
+      if (isVanSales) {
+        selectedTimeFilter.value = TimeFilter.all;
+        if (selectedRsnId.value.isEmpty) hasOlderRecords.value = false;
+      }
       filter();
     }
   }
@@ -302,7 +404,12 @@ class ExceptionEroorController extends GetxController {
     rsnController.clear();
     appVersionController.clear();
 
-    fetchExceptions();
+    if (isVanSales) {
+      hasOlderRecords.value = false;
+      filter();
+    } else {
+      fetchExceptions();
+    }
   }
 
   // 🗑️ DELETE ONE

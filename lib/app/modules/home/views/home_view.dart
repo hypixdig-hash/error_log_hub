@@ -1,10 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:intl/intl.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:vansales_firebase_erorrs/app/data/services/van_sales_read_usage.dart';
 import 'package:vansales_firebase_erorrs/app/data/utils/error_utils.dart';
 import 'package:vansales_firebase_erorrs/app/modules/exception_eroor/views/exception_eroor_detail.dart';
 import 'package:vansales_firebase_erorrs/app/modules/function_eroor_404/views/function_error_404_detail.dart';
 import 'package:vansales_firebase_erorrs/app/routes/app_pages.dart';
 import '../controllers/home_controller.dart';
+import 'van_sales_error_tools.dart';
 
 class HomeView extends GetView<HomeController> {
   const HomeView({super.key});
@@ -102,7 +106,7 @@ class HomeView extends GetView<HomeController> {
                                   );
                                 }),
                               ),
-                              Container(
+                              if (!controller.isVanSales) Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                                 decoration: BoxDecoration(
                                   color: Colors.green.withValues(alpha: 0.25),
@@ -128,9 +132,9 @@ class HomeView extends GetView<HomeController> {
                             ],
                           ),
                           const SizedBox(height: 8),
-                          const Text(
-                            'Live diagnostics & crash analysis console',
-                            style: TextStyle(fontSize: 13, color: Colors.white70),
+                          Text(
+                            controller.isVanSales ? 'Search 404 errors and exceptions' : 'Live diagnostics & crash analysis console',
+                            style: const TextStyle(fontSize: 13, color: Colors.white70),
                           ),
                         ],
                       ),
@@ -146,7 +150,7 @@ class HomeView extends GetView<HomeController> {
                 ),
                 IconButton(
                   icon: const Icon(Icons.refresh, color: Colors.white),
-                  tooltip: 'Refresh Dashboard',
+                  tooltip: controller.isVanSales ? 'Load recent overview' : 'Refresh Dashboard',
                   onPressed: controller.fetchDashboardMetrics,
                 ),
               ],
@@ -158,9 +162,28 @@ class HomeView extends GetView<HomeController> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    if (controller.isVanSales)
+                      Wrap(
+                        spacing: 8,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: () => Get.to(() => const VanSalesErrorLookup()),
+                            icon: const Icon(Icons.manage_search),
+                            label: const Text('Find by log ID'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: () => Get.to(() => const VanSalesSavedErrorList()),
+                            icon: const Icon(Icons.bookmarks_outlined),
+                            label: const Text('Saved errors'),
+                          ),
+                        ],
+                      ),
+                    if (controller.isVanSales) _buildDailyReads(),
                     // 📊 Today's Metrics Grid
                     Obx(
-                      () => Row(
+                      () => controller.isVanSales && !controller.hasLoadedOverview.value
+                          ? const SizedBox.shrink()
+                          : Row(
                         children: [
                           Expanded(
                             child: _metricTile(
@@ -213,11 +236,23 @@ class HomeView extends GetView<HomeController> {
                       color: Colors.redAccent,
                       onTap: controller.openFunction404,
                     ),
+                    if (controller.isVanSales)
+                      Obx(() {
+                        if (controller.hasLoadedOverview.value) return const SizedBox.shrink();
+                        return TextButton.icon(
+                          onPressed: controller.isLoading.value ? null : controller.fetchDashboardMetrics,
+                          icon: const Icon(Icons.refresh),
+                          label: Text(controller.isLoading.value ? 'Loading overview…' : 'Load recent overview'),
+                        );
+                      }),
 
                     const SizedBox(height: 20),
 
                     // 📱 Route & Version Distribution Card
                     Obx(() {
+                      if (controller.isVanSales && !controller.hasLoadedOverview.value) {
+                        return const SizedBox.shrink();
+                      }
                       final latestVer = controller.latestDetectedVersion.value;
                       final onLatest = controller.routesOnLatestVersion.value;
                       final totalRoutes = controller.totalUniqueRoutes.value;
@@ -479,6 +514,57 @@ class HomeView extends GetView<HomeController> {
         ),
       ),
     );
+  }
+
+  Widget _buildDailyReads() {
+    final format = NumberFormat.decimalPattern();
+    final limit = format.format(VanSalesReadUsage.dailyFreeReads);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Daily Firestore reads', style: TextStyle(fontWeight: FontWeight.bold)),
+            const SizedBox(height: 6),
+            Obx(() {
+              final reads = format.format(VanSalesReadUsage.to.estimatedReads.value);
+              final budget = format.format(VanSalesReadUsage.to.dailyBudget.value);
+              return Text('$reads of $budget estimated reads used for lookups, searches, and overview on this device.');
+            }),
+            Obx(() => DropdownButtonFormField<int>(
+              initialValue: VanSalesReadUsage.to.dailyBudget.value,
+              decoration: const InputDecoration(labelText: 'Daily monitor read budget'),
+              items: [
+                for (final reads in VanSalesReadUsage.budgetOptions)
+                  DropdownMenuItem(value: reads, child: Text('${format.format(reads)} reads')),
+              ],
+              onChanged: (reads) {
+                if (reads != null) VanSalesReadUsage.to.setBudget(reads);
+              },
+            )),
+            const SizedBox(height: 8),
+            const Text('This budget covers manual requests. Live alerts use separate reads.'),
+            Text('Project free limit: $limit reads per day. Resets around midnight Pacific time.'),
+            TextButton.icon(
+              onPressed: _openProjectUsage,
+              icon: const Icon(Icons.open_in_new),
+              label: const Text('View project usage in Firebase'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openProjectUsage() async {
+    final url = Uri.parse('https://console.firebase.google.com/project/realsoft-vansales/firestore/usage');
+    try {
+      if (await launchUrl(url, mode: LaunchMode.externalApplication)) return;
+    } catch (_) {
+      // The console can also be opened from a signed-in browser.
+    }
+    Get.snackbar('Could not open Firebase', 'Open Firestore Usage in the Firebase console.');
   }
 
   Widget _metricTile({

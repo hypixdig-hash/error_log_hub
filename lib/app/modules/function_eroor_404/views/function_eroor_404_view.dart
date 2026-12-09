@@ -28,7 +28,7 @@ class FunctionEroor404View extends GetView<FunctionEroor404Controller> {
         centerTitle: true,
         actions: [
           // 🟢 Live Mode Toggle
-          Obx(
+          if (!controller.isVanSales) Obx(
             () => IconButton(
               tooltip: controller.isLiveMode.value ? 'Live Monitoring Active' : 'Enable Live Stream',
               icon: Stack(
@@ -77,6 +77,7 @@ class FunctionEroor404View extends GetView<FunctionEroor404Controller> {
             child: TextField(
               controller: controller.searchController,
               onChanged: controller.onSearchChanged,
+              onSubmitted: controller.isVanSales ? (_) => controller.fetchErrors() : null,
               decoration: InputDecoration(
                 hintText: 'Search function, message, route, RSN...',
                 prefixIcon: const Icon(Icons.search, size: 20),
@@ -171,9 +172,28 @@ class FunctionEroor404View extends GetView<FunctionEroor404Controller> {
 
           const SizedBox(height: 6),
 
+          if (controller.isVanSales)
+            Obx(() => FilledButton.icon(
+              onPressed: controller.isLoading.value ? null : () => controller.fetchErrors(),
+              icon: const Icon(Icons.search),
+              label: const Text('Search logs'),
+            )),
+
           // 📋 List View
           Expanded(
             child: Obx(() {
+              if (controller.isVanSales && !controller.hasSearched.value && !controller.isLoading.value) {
+                return const Center(
+                  child: Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Text(
+                      'Choose a time range or enter an RSN ID in Filters. '
+                      'Keyword search checks the records you load.',
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                );
+              }
               if (controller.isLoading.value && controller.errors.isEmpty) {
                 return const Center(child: CircularProgressIndicator());
               }
@@ -191,6 +211,17 @@ class FunctionEroor404View extends GetView<FunctionEroor404Controller> {
               }
             }),
           ),
+          Obx(() {
+            if (!controller.hasOlderRecords.value || controller.isLiveMode.value) {
+              return const SizedBox.shrink();
+            }
+            return TextButton(
+              onPressed: controller.isLoading.value
+                  ? null
+                  : () => controller.fetchErrors(loadOlder: true),
+              child: Text(controller.selectedRsnId.value.isEmpty ? 'Load older records' : 'Load more records'),
+            );
+          }),
         ],
       ),
     );
@@ -528,7 +559,7 @@ class FunctionEroor404View extends GetView<FunctionEroor404Controller> {
               TextField(
                 controller: controller.rsnController,
                 decoration: const InputDecoration(labelText: 'RSN ID', border: OutlineInputBorder()),
-                onChanged: (v) => controller.selectedRsnId.value = v.trim(),
+                onChanged: controller.setRsnFilter,
               ),
               const SizedBox(height: 12),
               TextField(
@@ -576,12 +607,11 @@ class FunctionEroor404View extends GetView<FunctionEroor404Controller> {
                     DropdownMenuItem(value: 50, child: Text('50 records')),
                     DropdownMenuItem(value: 100, child: Text('100 records')),
                     DropdownMenuItem(value: 200, child: Text('200 records')),
-                    DropdownMenuItem(value: 0, child: Text('All records')),
                   ],
                   onChanged: (v) {
                     if (v != null) {
                       controller.limit.value = v;
-                      controller.fetchErrors();
+                      if (!controller.isVanSales) controller.fetchErrors();
                     }
                   },
                 ),
@@ -602,8 +632,12 @@ class FunctionEroor404View extends GetView<FunctionEroor404Controller> {
                   Expanded(
                     child: ElevatedButton(
                       onPressed: () {
-                        controller.filter();
                         Get.back();
+                        if (controller.isVanSales) {
+                          controller.fetchErrors();
+                        } else {
+                          controller.filter();
+                        }
                       },
                       child: const Text('Apply'),
                     ),

@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
+import 'package:vansales_firebase_erorrs/app/data/services/van_sales_saved_errors.dart';
+import 'package:vansales_firebase_erorrs/app/data/utils/firebase_app_manager.dart';
+import 'package:vansales_firebase_erorrs/app/modules/home/views/van_sales_bookmark_button.dart';
 import 'package:vansales_firebase_erorrs/app/data/utils/error_utils.dart';
 import 'package:vansales_firebase_erorrs/app/modules/exception_eroor/views/exception_eroor_detail.dart';
 
@@ -10,11 +13,13 @@ class FunctionEroor404DetailView extends StatelessWidget {
     required this.data,
     this.occurrenceCount,
     this.instances,
+    this.vanSales,
   });
 
   final Map<String, dynamic> data;
   final int? occurrenceCount;
   final List<Map<String, dynamic>>? instances;
+  final bool? vanSales;
 
   @override
   Widget build(BuildContext context) {
@@ -26,6 +31,22 @@ class FunctionEroor404DetailView extends StatelessWidget {
         title: const Text('Function Error Details', style: TextStyle(fontWeight: FontWeight.bold)),
         centerTitle: true,
         actions: [
+          if (vanSales ?? (FirebaseAppManager.getActiveAppId() == FirebaseAppManager.appIdVanSales)) ...[
+            VanSalesBookmarkButton(type: VanSalesErrorType.function404, data: data),
+            if (data['id'] is String)
+              IconButton(
+                tooltip: 'Copy document ID',
+                icon: const Icon(Icons.fingerprint),
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: data['id'] as String));
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Document ID copied.')),
+                    );
+                  }
+                },
+              ),
+          ],
           IconButton(
             icon: const Icon(Icons.share_outlined),
             tooltip: 'Copy Bug Report',
